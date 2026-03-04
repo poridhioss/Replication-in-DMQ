@@ -174,7 +174,7 @@ app.get('/consume/:key', async (req, res) => {
         return res.json({
           ...response.data,
           servedBy: nodeName,
-          failover: promotedNodes.size > 0,
+          failover: promotedNodes.has(rawPrimary),
           source: nodeName === rawPrimary ? 'primary' : 'replica',
         });
       }
