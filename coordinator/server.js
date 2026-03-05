@@ -39,67 +39,42 @@ const monitor = new HealthMonitor({
     console.log(`[Coordinator] 🔴 FAILOVER TRIGGERED for ${failedNode}`);
     console.log(`${'='.repeat(60)}`);
 
-    // Find the replica that should be promoted (first healthy clockwise node)
-    // We use a dummy key known to map to the failed node, but in practice we
-    // promote the first replica in the replication group of the failed node.
-    // Strategy: look up any key that has failedNode as primary.
-    // Simpler: promote the next node in the ring after failedNode.
-
-    const allNodes = ring.getAllNodeNames();
-    const failedIndex = allNodes.indexOf(failedNode);
-    let promotedNode = null;
-
-    // Walk clockwise through node list to find a healthy, non-failed node
-    for (let i = 1; i < allNodes.length; i++) {
-      const candidate = allNodes[(failedIndex + i) % allNodes.length];
-      const candidateUrl = ring.getNodeUrl(candidate);
-      try {
-        await axios.get(`${candidateUrl}/health`, { timeout: 2000 });
-        promotedNode = candidate;
-        break;
-      } catch {
-        console.log(`[Coordinator] Candidate ${candidate} also unhealthy, skipping`);
-      }
-    }
-
-    if (!promotedNode) {
-      console.log(`[Coordinator] 🚨 No healthy replica found for ${failedNode}. System degraded.`);
-      return;
-    }
-
-    // Tell the promoted node it is now primary
-    try {
-      await axios.post(`${ring.getNodeUrl(promotedNode)}/promote`);
-    } catch (err) {
-      console.log(`[Coordinator] Failed to send promote signal: ${err.message}`);
-    }
-
-    promotedNodes.set(failedNode, promotedNode);
+    // Per-key promotion: we do not promote a single node. For each key whose
+    // primary was failedNode, the effective primary will be resolved at
+    // produce/consume time as the first healthy replica for that key.
+    promotedNodes.set(failedNode, null);
     monitor.markFailedOver(failedNode);
 
     const event = {
       failedNode,
-      promotedNode,
+      promotedNode: 'per-key (first healthy replica)',
       timestamp: new Date().toISOString(),
     };
     failoverEvents.push(event);
 
-    console.log(`[Coordinator] ✅ ${promotedNode} promoted as new primary for ${failedNode}'s partitions`);
+    console.log(`[Coordinator] ✅ ${failedNode} marked failed. Effective primary per key = first healthy replica.`);
     console.log(`${'='.repeat(60)}\n`);
   },
 
   onRecovery: (recoveredNode) => {
     console.log(`[Coordinator] 🟢 ${recoveredNode} has recovered.`);
-    console.log(`[Coordinator] Keeping current topology — ${promotedNodes.get(recoveredNode) || 'original'} remains primary.`);
+    console.log(`[Coordinator] Keeping current topology — effective primary remains first healthy replica per key.`);
   },
 });
 
 monitor.start();
 
-// Helper: resolve effective primary for a node
-function resolveEffectivePrimary(primary) {
-  // If this primary has failed over, return the promoted replacement
-  return promotedNodes.get(primary) || primary;
+// Helper: resolve effective primary for a key (primary + its replica list)
+// When primary has failed, returns the first healthy replica for that key.
+function resolveEffectivePrimary(primary, replicas) {
+  if (!promotedNodes.has(primary)) return primary;
+
+  const status = monitor.getStatus();
+  for (const nodeName of replicas) {
+    const s = status[nodeName] && status[nodeName].status;
+    if (s === 'HEALTHY' || s === 'RECOVERED') return nodeName;
+  }
+  return replicas[0] || primary;
 }
 
 // Routes
@@ -117,8 +92,8 @@ app.post('/produce', async (req, res) => {
   }
 
   const { primary: rawPrimary, replicas: rawReplicas, keyHash } = ring.getNodesForKey(key, REPLICATION_FACTOR);
-  const primary = resolveEffectivePrimary(rawPrimary);
-  const replicas = rawReplicas.map(resolveEffectivePrimary).filter(n => n !== primary);
+  const primary = resolveEffectivePrimary(rawPrimary, rawReplicas);
+  const replicas = rawReplicas.filter(n => n !== primary);
 
   const primaryUrl = ring.getNodeUrl(primary);
   const replicaUrls = replicas.map(n => ring.getNodeUrl(n)).filter(Boolean);
@@ -156,11 +131,11 @@ app.post('/produce', async (req, res) => {
 app.get('/consume/:key', async (req, res) => {
   const { key } = req.params;
   const { primary: rawPrimary, replicas: rawReplicas } = ring.getNodesForKey(key, REPLICATION_FACTOR);
-  const primary = resolveEffectivePrimary(rawPrimary);
-  const replicas = rawReplicas.map(resolveEffectivePrimary);
+  const primary = resolveEffectivePrimary(rawPrimary, rawReplicas);
+  const otherReplicas = rawReplicas.filter(r => r !== primary);
 
   // Try primary first, then each replica
-  const candidates = [primary, ...replicas];
+  const candidates = [primary, ...otherReplicas];
 
   for (const nodeName of candidates) {
     const url = ring.getNodeUrl(nodeName);
@@ -169,13 +144,12 @@ app.get('/consume/:key', async (req, res) => {
     try {
       const response = await axios.get(`${url}/fetch/${key}`, { timeout: 2000 });
       if (response.data.success) {
-        const failover = nodeName !== primary;
-        console.log(`[Coordinator] CONSUME key="${key}" → served by ${nodeName}${failover ? ' (FAILOVER)' : ''}`);
+        console.log(`[Coordinator] CONSUME key="${key}" → served by ${nodeName}${promotedNodes.has(rawPrimary) ? ' (FAILOVER)' : ''}`);
         return res.json({
           ...response.data,
           servedBy: nodeName,
           failover: promotedNodes.has(rawPrimary),
-          source: nodeName === rawPrimary ? 'primary' : 'replica',
+          source: nodeName === primary ? 'primary' : 'replica',
         });
       }
     } catch {
@@ -201,8 +175,8 @@ app.get('/ring', (req, res) => {
 app.get('/route/:key', (req, res) => {
   const { key } = req.params;
   const { primary: rawPrimary, replicas: rawReplicas, keyHash } = ring.getNodesForKey(key, REPLICATION_FACTOR);
-  const primary = resolveEffectivePrimary(rawPrimary);
-  const replicas = rawReplicas.map(resolveEffectivePrimary);
+  const primary = resolveEffectivePrimary(rawPrimary, rawReplicas);
+  const replicas = rawReplicas.filter(r => r !== primary);
 
   res.json({
     key,
@@ -228,9 +202,15 @@ app.get('/health/nodes', (req, res) => {
  * Shows failover history.
  */
 app.get('/failover/status', (req, res) => {
+  const activePromotions = Object.fromEntries(
+    [...promotedNodes.entries()].map(([failed, promoted]) => [
+      failed,
+      promoted ?? 'per-key (first healthy replica)',
+    ])
+  );
   res.json({
     totalFailovers: failoverEvents.length,
-    activePromotions: Object.fromEntries(promotedNodes),
+    activePromotions,
     events: failoverEvents,
   });
 });

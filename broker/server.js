@@ -132,17 +132,6 @@ app.get('/log', (req, res) => {
   });
 });
 
-// Mark node as writable primary (called during failover promotion)
-app.post('/promote', (req, res) => {
-  log('Promoted to PRIMARY (failover)');
-  // All replica entries become primary entries in the log
-  replicationLog.push({
-    event: 'promoted_to_primary',
-    timestamp: new Date().toISOString(),
-  });
-  res.json({ success: true, node: NODE_ID, message: 'Node promoted to primary' });
-});
-
 // Start the server
 app.listen(PORT, () => {
   log(`Broker node listening on port ${PORT}`);
